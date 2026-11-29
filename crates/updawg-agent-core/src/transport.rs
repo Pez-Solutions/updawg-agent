@@ -397,6 +397,10 @@ impl MtlsTransport {
 /// pinning done at enrollment. A new key is adopted only if it is endorsed by
 /// one this host already holds ([`PinnedKeys::adopt`]).
 ///
+/// A retired key missing from the offer is kept too, as retired. Otherwise a
+/// later offer could bring it back as a key this host has never seen, and the
+/// endorsement that made it would still verify.
+///
 /// Nobody is watching during a renewal, so a rejected key set doesn't fail
 /// the renewal. It keeps the current set and logs an error. There's no
 /// `--accept-new-org-key` override here for the same reason.
@@ -427,7 +431,7 @@ fn merge_org_keys(
         return Ok(identity.org_signing_keys.clone());
     }
 
-    if let Err(e) = pinned.adopt(&response.org_signing_keys) {
+    if let Err(e) = pinned.adopt(&response.org_signing_keys, chrono::Utc::now()) {
         tracing::error!(
             reason = %e,
             "the renewal offered an organization signing key this host cannot follow; keeping \
@@ -441,7 +445,20 @@ fn merge_org_keys(
         keys = ?offered.describe(),
         "adopted organization signing keys offered at renewal"
     );
-    Ok(response.org_signing_keys.clone())
+    let mut merged = response.org_signing_keys.clone();
+    for pinned_key in &identity.org_signing_keys {
+        let retired = matches!(
+            pinned_key.status,
+            updawg_protocol::SigningKeyStatus::Retired
+        );
+        let offered_again = merged
+            .iter()
+            .any(|k| k.key_id == pinned_key.key_id || k.public_key == pinned_key.public_key);
+        if retired && !offered_again {
+            merged.push(pinned_key.clone());
+        }
+    }
+    Ok(merged)
 }
 
 const JOB_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);

@@ -34,9 +34,12 @@ pub struct EndorsedKey {
 ///   holds as `active` or `retiring`, by material and id together. Without
 ///   this, an endorsement by a since-revoked key would keep verifying.
 /// - `new_key`: covers the bytes about to be pinned.
-/// - `issued_at`: not a freshness check, since an agent that was off for a
-///   month still needs to follow a rotation. It lets the audit trail and the
-///   agent's log agree on which rotation this was.
+/// - `issued_at`: lets the audit trail and the agent's log agree on which
+///   rotation this was. The agent also refuses to follow an endorsement
+///   older than its certificate lifetime allows a host to have missed
+///   (`updawg_crypto::MAX_ENDORSEMENT_AGE_DAYS`, 100 days), since an
+///   endorsement never lapses on its own and would otherwise revive a key
+///   the organization retired.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndorsementStatement {
     pub org_id: OrgId,
