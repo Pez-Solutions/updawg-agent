@@ -217,11 +217,11 @@ impl<'a> Enroller<'a> {
         // chain from previously pinned keys; the anchor is the operator's own
         // statement of which key to trust.
         if let Some(anchor) = &self.trusted_org_key {
-            PinnedKeys::anchored(anchor, &response.org_signing_keys).map_err(|e| {
-                EnrollError::NotTheTrustedKey {
+            PinnedKeys::anchored(anchor, &response.org_signing_keys, chrono::Utc::now()).map_err(
+                |e| EnrollError::NotTheTrustedKey {
                     detail: e.to_string(),
-                }
-            })?;
+                },
+            )?;
         }
 
         if let Some(current) = &existing {
@@ -299,7 +299,7 @@ fn check_key_endorsements(
     options: EnrollOptions,
 ) -> Result<()> {
     let pinned = PinnedKeys::from_wire(&current.org_signing_keys)?;
-    match pinned.adopt(offered) {
+    match pinned.adopt(offered, chrono::Utc::now()) {
         Ok(_) => Ok(()),
         Err(e) if options.accept_new_org_key => {
             tracing::warn!(
@@ -639,7 +639,7 @@ mod tests {
             let _ = self.pair.public_key();
             let statement = updawg_protocol::EndorsementStatement {
                 org_id: updawg_protocol::OrgId::new("org_test"),
-                issued_at: "2026-09-24T11:00:00Z".parse().unwrap(),
+                issued_at: chrono::Utc::now() - chrono::Duration::days(1),
                 previous_key: updawg_protocol::EndorsedKey {
                     key_id: SigningKeyId::new(my_id),
                     public_key: self.wire.clone(),

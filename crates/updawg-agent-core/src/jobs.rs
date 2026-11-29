@@ -685,7 +685,8 @@ impl Executor {
     /// The keys a job must verify against. With `trusted_org_key` set, the
     /// anchor and the keys that chain from it, worked out again for every
     /// job: a host enrolled before the operator set it must not go on
-    /// trusting a key that doesn't lead back to it.
+    /// trusting a key that doesn't lead back to it. Endorsement ages were
+    /// checked when the keys were adopted, so they aren't checked again here.
     fn pinned_keys(&self, identity: &crate::state::Identity) -> Result<PinnedKeys, String> {
         let anchor = self
             .config
@@ -694,15 +695,14 @@ impl Executor {
         match anchor {
             None => PinnedKeys::from_wire(&identity.org_signing_keys)
                 .map_err(|e| format!("this host's pinned organization keys are unusable: {e}")),
-            Some(anchor) => {
-                PinnedKeys::anchored(&anchor, &identity.org_signing_keys).map_err(|e| {
+            Some(anchor) => PinnedKeys::anchored_pinned(&anchor, &identity.org_signing_keys)
+                .map_err(|e| {
                     format!(
                         "this host's pinned organization keys don't all lead back to \
                      trusted_org_key in agent.toml ({e}); re-enroll it with \
                      `updawgctl enroll --force`"
                     )
-                })
-            }
+                }),
         }
     }
 

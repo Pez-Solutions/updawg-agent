@@ -646,7 +646,7 @@ impl RotationKey {
         use base64::Engine as _;
         let statement = updawg_protocol::EndorsementStatement {
             org_id: updawg_protocol::OrgId::new("org_test"),
-            issued_at: "2026-09-24T11:00:00Z".parse().unwrap(),
+            issued_at: chrono::Utc::now() - chrono::Duration::days(1),
             previous_key: updawg_protocol::EndorsedKey {
                 key_id: updawg_protocol::SigningKeyId::new(my_id),
                 public_key: self.wire.clone(),
@@ -767,4 +767,43 @@ fn a_renewal_that_drops_a_relied_on_key_keeps_the_pinned_set() {
     .unwrap();
 
     assert_eq!(key_ids(&merged), vec!["sk_old"]);
+}
+
+/// A retired key the offer leaves out stays pinned as retired, so a later
+/// offer can't present it as new with the endorsement that first made it.
+#[test]
+fn a_retired_key_left_out_of_a_renewal_stays_retired() {
+    use updawg_protocol::SigningKeyStatus;
+    let (a, b, c) = (RotationKey::new(), RotationKey::new(), RotationKey::new());
+    let mut b_active = b.offered("sk_b", SigningKeyStatus::Active);
+    b_active.endorsement = Some(a.endorse("sk_a", "sk_b", &b));
+    let mut c_active = c.offered("sk_c", SigningKeyStatus::Active);
+    c_active.endorsement = Some(a.endorse("sk_a", "sk_c", &c));
+
+    let identity = identity_with(vec![
+        a.offered("sk_a", SigningKeyStatus::Active),
+        b.offered("sk_b", SigningKeyStatus::Retired),
+    ]);
+    let merged = merge_org_keys(
+        &identity,
+        &renewal_offering(vec![
+            a.offered("sk_a", SigningKeyStatus::Retiring),
+            c_active,
+        ]),
+    )
+    .unwrap();
+    assert_eq!(key_ids(&merged), vec!["sk_a", "sk_c", "sk_b"]);
+    assert_eq!(merged[2].status, SigningKeyStatus::Retired);
+
+    // The next renewal offers B as active again, endorsed by A.
+    let revived = merge_org_keys(
+        &identity_with(merged.clone()),
+        &renewal_offering(vec![
+            a.offered("sk_a", SigningKeyStatus::Retiring),
+            b_active,
+            merged[1].clone(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(revived, merged, "B must not come back");
 }

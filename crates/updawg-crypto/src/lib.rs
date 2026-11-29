@@ -7,11 +7,19 @@
 //!
 //! On rotation the old key endorses the new one, so the agent can follow a
 //! rotation without trusting the server. See [`PinnedKeys::adopt`].
+//!
+//! Endorsements are never withdrawn, so on their own they would let a server
+//! bring back a key the organization retired: "B, active, endorsed by A" stays
+//! true for ever to a host that never saw B retired. Two rules bound that. An
+//! endorsement is followed only while it is younger than
+//! [`MAX_ENDORSEMENT_AGE_DAYS`], and a key this host has seen retired stays
+//! retired, even if a later key set leaves it out.
 
 pub mod cert;
 pub mod key;
 pub mod org_key;
 
+use chrono::{DateTime, Utc};
 use std::fmt;
 use updawg_protocol::{OrgSigningKey, SigningKeyStatus};
 
@@ -26,6 +34,24 @@ pub const ED25519_SPKI_PREFIX: &[u8] = &[
 ];
 
 const ED25519_KEY_LEN: usize = 32;
+
+/// How old an endorsement may be when this host first follows it.
+///
+/// A host learns the organization's keys at enrollment and at certificate
+/// renewal, and the server offers every key it has, retired ones included.
+/// The server issues 30-day certificates, the agent accepts none that lasts
+/// longer than 90 ([`cert`]), and an expired one can't be renewed, so a host
+/// that keeps renewing sees each new key within 90 days of the rotation that
+/// made it. An older endorsement for a key the host has never seen is
+/// either a key the organization has since moved past, offered as current, or
+/// a host that was away too long to follow on its own. Either way it needs an
+/// operator: re-enrollment, with `trusted_org_key` set to a current key.
+/// The 10 days beyond 90 allow for a wrong clock.
+///
+/// Only checked when a key is first adopted. Keys already pinned were
+/// checked then, and keep verifying for as long as the organization lists
+/// them.
+pub const MAX_ENDORSEMENT_AGE_DAYS: i64 = 100;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -68,6 +94,16 @@ pub enum CryptoError {
     KeyRetired { key_id: String },
     #[error("organization key {key_id} is in the set twice, by its id or its key")]
     DuplicateOrgKey { key_id: String },
+    #[error("organization key {key_id} has the key material this host already pins as {pinned_as}")]
+    KeyRenamed { key_id: String, pinned_as: String },
+    #[error(
+        "the endorsement offered for organization key {key_id} was issued at {issued_at}, more \
+         than {MAX_ENDORSEMENT_AGE_DAYS} days ago. A host that keeps renewing sees every rotation \
+         sooner than that, so this is a key the organization has moved past or a host that was \
+         away too long; re-enroll it, with trusted_org_key set to the organization's current key \
+         if it uses one"
+    )]
+    StaleEndorsement { key_id: String, issued_at: String },
     #[error("the server offered no usable organization signing key")]
     NoUsableOrgKey,
     #[error(
@@ -324,6 +360,15 @@ impl PinnedKeys {
     /// - If any offered key fails, the whole set is rejected and the caller
     ///   keeps what it had, so a host never trusts half a rotation.
     ///
+    /// - Every endorsement followed must be younger than
+    ///   [`MAX_ENDORSEMENT_AGE_DAYS`] at `now`. Endorsements are never
+    ///   withdrawn, so without this a server could offer a key the
+    ///   organization retired long ago as active again, to a host that never
+    ///   saw it retired. An endorsement dated after `now` is accepted: a host
+    ///   whose clock is behind still follows a rotation.
+    /// - A new key can't reuse the material of a key this host already pins
+    ///   under another id.
+    ///
     /// Chains of any length work as long as every link is offered.
     ///
     /// The statement's `org_id` isn't checked here. An endorsement from
@@ -333,7 +378,13 @@ impl PinnedKeys {
     ///
     /// # Errors
     /// Every error names the offending key.
-    pub fn adopt(&self, offered: &[OrgSigningKey]) -> Result<Self> {
+    pub fn adopt(&self, offered: &[OrgSigningKey], now: DateTime<Utc>) -> Result<Self> {
+        self.follow(offered, Some(now))
+    }
+
+    /// [`PinnedKeys::adopt`], with `now` as `None` for keys this host has
+    /// already adopted: endorsement ages were checked when they were.
+    fn follow(&self, offered: &[OrgSigningKey], now: Option<DateTime<Utc>>) -> Result<Self> {
         let parsed = Self::from_wire(offered)?;
 
         let mut trusted: Vec<PinnedKey> = Vec::with_capacity(parsed.keys.len());
@@ -363,10 +414,19 @@ impl PinnedKeys {
                     trusted.push(key.clone());
                 }
                 // not added to `authority`: a retired key endorses nothing
-                None if matches!(key.status, SigningKeyStatus::Retired) => {
-                    trusted.push(key.clone());
+                None => {
+                    if let Some(other) = self.keys.iter().find(|k| k.key == key.key) {
+                        return Err(CryptoError::KeyRenamed {
+                            key_id: key.key_id.clone(),
+                            pinned_as: other.key_id.clone(),
+                        });
+                    }
+                    if matches!(key.status, SigningKeyStatus::Retired) {
+                        trusted.push(key.clone());
+                    } else {
+                        pending.push((key, wire));
+                    }
                 }
-                None => pending.push((key, wire)),
             }
         }
 
@@ -376,7 +436,7 @@ impl PinnedKeys {
             let before = pending.len();
             let mut still_pending = Vec::with_capacity(before);
             for (key, wire) in pending {
-                match endorsed_by(&authority, key, wire) {
+                match endorsed_by(&authority, key, wire, now) {
                     Ok(()) => {
                         trusted.push(key.clone());
                         authority.push(key.clone());
@@ -387,7 +447,7 @@ impl PinnedKeys {
             if still_pending.len() == before {
                 // no progress; re-run the first one to surface its error
                 let (key, wire) = still_pending[0];
-                endorsed_by(&authority, key, wire)?;
+                endorsed_by(&authority, key, wire, now)?;
                 unreachable!("endorsed_by returned Ok on a key that did not move");
             }
             pending = still_pending;
@@ -410,7 +470,31 @@ impl PinnedKeys {
     /// # Errors
     /// [`CryptoError::AnchorNotOffered`] if no offered key has the anchor's
     /// material, and every error [`PinnedKeys::adopt`] returns.
-    pub fn anchored(anchor: &OrgPublicKey, offered: &[OrgSigningKey]) -> Result<Self> {
+    pub fn anchored(
+        anchor: &OrgPublicKey,
+        offered: &[OrgSigningKey],
+        now: DateTime<Utc>,
+    ) -> Result<Self> {
+        Self::from_anchor(anchor, offered, Some(now))
+    }
+
+    /// Checks that keys this host has already pinned all lead back to the
+    /// anchor, as [`PinnedKeys::anchored`] does, but without the endorsement
+    /// age: it was checked when each key was adopted, and a job should not
+    /// start failing because the rotation that made its key is now old.
+    ///
+    /// # Errors
+    /// As for [`PinnedKeys::anchored`], apart from
+    /// [`CryptoError::StaleEndorsement`].
+    pub fn anchored_pinned(anchor: &OrgPublicKey, pinned: &[OrgSigningKey]) -> Result<Self> {
+        Self::from_anchor(anchor, pinned, None)
+    }
+
+    fn from_anchor(
+        anchor: &OrgPublicKey,
+        offered: &[OrgSigningKey],
+        now: Option<DateTime<Utc>>,
+    ) -> Result<Self> {
         let parsed = Self::from_wire(offered)?;
         let root = parsed
             .keys
@@ -426,7 +510,7 @@ impl PinnedKeys {
                 status: SigningKeyStatus::Active,
             }],
         };
-        base.adopt(offered)
+        base.follow(offered, now)
     }
 
     /// Checks the signature over [`updawg_protocol::Job::signing_bytes`]
@@ -484,7 +568,12 @@ const fn trust_rank(status: SigningKeyStatus) -> u8 {
     }
 }
 
-fn endorsed_by(trusted: &[PinnedKey], key: &PinnedKey, wire: &OrgSigningKey) -> Result<()> {
+fn endorsed_by(
+    trusted: &[PinnedKey],
+    key: &PinnedKey,
+    wire: &OrgSigningKey,
+    now: Option<DateTime<Utc>>,
+) -> Result<()> {
     use base64::Engine as _;
 
     let broken = |detail: String| CryptoError::BrokenEndorsement {
@@ -502,6 +591,16 @@ fn endorsed_by(trusted: &[PinnedKey], key: &PinnedKey, wire: &OrgSigningKey) -> 
     let statement = endorsement
         .statement()
         .map_err(|e| broken(format!("its statement does not parse: {e}")))?;
+
+    if let Some(now) = now
+        && now.signed_duration_since(statement.issued_at)
+            > chrono::Duration::days(MAX_ENDORSEMENT_AGE_DAYS)
+    {
+        return Err(CryptoError::StaleEndorsement {
+            key_id: key.key_id.clone(),
+            issued_at: statement.issued_at.to_rfc3339(),
+        });
+    }
 
     // Match on material as well as id, or the server could pick which bytes
     // an endorsed id refers to.
@@ -669,6 +768,21 @@ mod tests {
         ));
     }
 
+    /// A day after [`TestOrgKey::endorse`] dates its endorsements.
+    fn next_day() -> DateTime<Utc> {
+        "2026-09-25T11:00:00Z".parse().unwrap()
+    }
+
+    impl PinnedKeys {
+        fn adopt_next_day(&self, offered: &[OrgSigningKey]) -> Result<Self> {
+            self.adopt(offered, next_day())
+        }
+
+        fn anchored_next_day(anchor: &OrgPublicKey, offered: &[OrgSigningKey]) -> Result<Self> {
+            Self::anchored(anchor, offered, next_day())
+        }
+    }
+
     struct TestOrgKey {
         pair: aws_lc_rs::signature::Ed25519KeyPair,
         wire: String,
@@ -702,10 +816,20 @@ mod tests {
             new_id: &str,
             new_key: &TestOrgKey,
         ) -> updawg_protocol::Endorsement {
+            self.endorse_at(my_id, new_id, new_key, "2026-09-24T11:00:00Z")
+        }
+
+        fn endorse_at(
+            &self,
+            my_id: &str,
+            new_id: &str,
+            new_key: &TestOrgKey,
+            issued_at: &str,
+        ) -> updawg_protocol::Endorsement {
             use base64::Engine as _;
             let statement = updawg_protocol::EndorsementStatement {
                 org_id: updawg_protocol::OrgId::new("org_test"),
-                issued_at: "2026-09-24T11:00:00Z".parse().unwrap(),
+                issued_at: issued_at.parse().unwrap(),
                 previous_key: updawg_protocol::EndorsedKey {
                     key_id: SigningKeyId::new(my_id),
                     public_key: self.wire.clone(),
@@ -769,6 +893,104 @@ mod tests {
 
     // ---- rotation ----
 
+    /// A host that only knows A, after the organization went A -> B -> C
+    /// and retired B: a server offering "B, active, endorsed by A" again
+    /// would get B trusted for ever, since A's endorsement never lapses.
+    #[test]
+    fn an_endorsement_older_than_a_host_could_have_missed_is_not_followed() {
+        let (a, b) = (TestOrgKey::new(), TestOrgKey::new());
+        let host = pinned(&[("sk_a", &a, SigningKeyStatus::Active)]);
+        let mut b_wire = offered("sk_b", &b.wire, SigningKeyStatus::Active);
+        b_wire.endorsement = Some(a.endorse_at("sk_a", "sk_b", &b, "2026-01-10T00:00:00Z"));
+        let set = [offered("sk_a", &a.wire, SigningKeyStatus::Retiring), b_wire];
+
+        let in_time: DateTime<Utc> = "2026-04-19T00:00:00Z".parse().unwrap(); // 99 days
+        assert_eq!(host.adopt(&set, in_time).unwrap().usable().len(), 2);
+
+        let late: DateTime<Utc> = "2026-04-21T00:00:00Z".parse().unwrap(); // 101 days
+        let err = host.adopt(&set, late).unwrap_err();
+        assert!(
+            matches!(err, CryptoError::StaleEndorsement { ref key_id, .. } if key_id == "sk_b"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("re-enroll"), "{err}");
+
+        // A host anchored on A, enrolling late, likewise.
+        let anchor = OrgPublicKey::parse("sk_a", &a.wire).unwrap();
+        assert!(matches!(
+            PinnedKeys::anchored(&anchor, &set, late),
+            Err(CryptoError::StaleEndorsement { .. })
+        ));
+        // But once adopted, the rotation's age never stops jobs verifying.
+        assert_eq!(
+            PinnedKeys::anchored_pinned(&anchor, &set)
+                .unwrap()
+                .usable()
+                .len(),
+            2
+        );
+    }
+
+    /// Every link of a chain counts, not only the last.
+    #[test]
+    fn a_stale_link_anywhere_in_a_chain_stops_it() {
+        let (a, b, c) = (TestOrgKey::new(), TestOrgKey::new(), TestOrgKey::new());
+        let host = pinned(&[("sk_a", &a, SigningKeyStatus::Active)]);
+        let mut b_wire = offered("sk_b", &b.wire, SigningKeyStatus::Retiring);
+        b_wire.endorsement = Some(a.endorse_at("sk_a", "sk_b", &b, "2026-01-10T00:00:00Z"));
+        let mut c_wire = offered("sk_c", &c.wire, SigningKeyStatus::Active);
+        c_wire.endorsement = Some(b.endorse_at("sk_b", "sk_c", &c, "2026-06-01T00:00:00Z"));
+        let set = [
+            offered("sk_a", &a.wire, SigningKeyStatus::Retiring),
+            b_wire,
+            c_wire,
+        ];
+        let now: DateTime<Utc> = "2026-06-02T00:00:00Z".parse().unwrap();
+        assert!(matches!(
+            host.adopt(&set, now),
+            Err(CryptoError::StaleEndorsement { ref key_id, .. }) if key_id == "sk_b"
+        ));
+    }
+
+    /// A host whose clock is behind the signer's still follows a rotation.
+    #[test]
+    fn an_endorsement_dated_after_the_hosts_clock_is_followed() {
+        let (a, b) = (TestOrgKey::new(), TestOrgKey::new());
+        let host = pinned(&[("sk_a", &a, SigningKeyStatus::Active)]);
+        let mut b_wire = offered("sk_b", &b.wire, SigningKeyStatus::Active);
+        b_wire.endorsement = Some(a.endorse_at("sk_a", "sk_b", &b, "2026-09-24T11:00:00Z"));
+        let behind: DateTime<Utc> = "2026-09-20T00:00:00Z".parse().unwrap();
+        assert!(
+            host.adopt(
+                &[offered("sk_a", &a.wire, SigningKeyStatus::Retiring), b_wire],
+                behind
+            )
+            .is_ok()
+        );
+    }
+
+    /// A key this host pins can't come back under a new id, where none of
+    /// what the host recorded about it would apply.
+    #[test]
+    fn a_pinned_key_offered_under_another_id_is_refused() {
+        let (a, b) = (TestOrgKey::new(), TestOrgKey::new());
+        let host = pinned(&[
+            ("sk_a", &a, SigningKeyStatus::Active),
+            ("sk_b", &b, SigningKeyStatus::Retired),
+        ]);
+        for status in [SigningKeyStatus::Active, SigningKeyStatus::Retired] {
+            let mut renamed = offered("sk_b2", &b.wire, status);
+            renamed.endorsement = Some(a.endorse("sk_a", "sk_b2", &b));
+            let err = host
+                .adopt_next_day(&[offered("sk_a", &a.wire, SigningKeyStatus::Active), renamed])
+                .unwrap_err();
+            assert!(
+                matches!(err, CryptoError::KeyRenamed { ref pinned_as, .. } if pinned_as == "sk_b"),
+                "{err}"
+            );
+        }
+    }
+
     #[test]
     fn an_endorsed_new_key_is_adopted() {
         let old = TestOrgKey::new();
@@ -779,7 +1001,7 @@ mod tests {
         new_wire.endorsement = Some(old.endorse("sk_old", "sk_new", &new));
 
         let adopted = host
-            .adopt(&[
+            .adopt_next_day(&[
                 offered("sk_old", &old.wire, SigningKeyStatus::Retiring),
                 new_wire,
             ])
@@ -796,7 +1018,7 @@ mod tests {
         let host = pinned(&[("sk_old", &old, SigningKeyStatus::Active)]);
 
         let err = host
-            .adopt(&[
+            .adopt_next_day(&[
                 offered("sk_old", &old.wire, SigningKeyStatus::Active),
                 offered("sk_new", &new.wire, SigningKeyStatus::Active),
             ])
@@ -817,7 +1039,7 @@ mod tests {
         new_wire.endorsement = Some(stranger.endorse("sk_stranger", "sk_new", &new));
 
         let err = host
-            .adopt(&[
+            .adopt_next_day(&[
                 offered("sk_old", &old.wire, SigningKeyStatus::Active),
                 new_wire,
             ])
@@ -838,7 +1060,7 @@ mod tests {
         new_wire.endorsement = Some(theirs.endorse("sk_theirs", "sk_new", &new));
 
         assert!(
-            host.adopt(&[
+            host.adopt_next_day(&[
                 offered("sk_ours", &ours.wire, SigningKeyStatus::Active),
                 new_wire
             ])
@@ -859,7 +1081,7 @@ mod tests {
         new_wire.endorsement = Some(old.endorse("sk_old", "sk_new", &endorsed));
 
         let err = host
-            .adopt(&[
+            .adopt_next_day(&[
                 offered("sk_old", &old.wire, SigningKeyStatus::Active),
                 new_wire,
             ])
@@ -881,7 +1103,7 @@ mod tests {
         new_wire.endorsement = Some(retired.endorse("sk_retired", "sk_new", &new));
 
         let err = host
-            .adopt(&[
+            .adopt_next_day(&[
                 offered("sk_retired", &retired.wire, SigningKeyStatus::Retired),
                 offered("sk_active", &active.wire, SigningKeyStatus::Active),
                 new_wire,
@@ -900,7 +1122,7 @@ mod tests {
         ]);
 
         let adopted = host
-            .adopt(&[
+            .adopt_next_day(&[
                 offered("sk_a", &key.wire, SigningKeyStatus::Retiring),
                 offered("sk_b", &other.wire, SigningKeyStatus::Active),
             ])
@@ -908,7 +1130,7 @@ mod tests {
         assert_eq!(adopted.usable().len(), 2);
 
         let adopted = host
-            .adopt(&[
+            .adopt_next_day(&[
                 offered("sk_a", &key.wire, SigningKeyStatus::Retired),
                 offered("sk_b", &other.wire, SigningKeyStatus::Active),
             ])
@@ -926,7 +1148,7 @@ mod tests {
         ]);
 
         let err = host
-            .adopt(&[
+            .adopt_next_day(&[
                 offered("sk_a", &key.wire, SigningKeyStatus::Active),
                 offered("sk_b", &other.wire, SigningKeyStatus::Active),
             ])
@@ -944,7 +1166,7 @@ mod tests {
         let host = pinned(&[("sk_a", &key, SigningKeyStatus::Active)]);
 
         let err = host
-            .adopt(&[offered("sk_a", &impostor.wire, SigningKeyStatus::Active)])
+            .adopt_next_day(&[offered("sk_a", &impostor.wire, SigningKeyStatus::Active)])
             .unwrap_err();
         assert!(matches!(
             err,
@@ -967,7 +1189,7 @@ mod tests {
         b_wire.endorsement = Some(a.endorse("sk_a", "sk_b", &b));
 
         let adopted = host
-            .adopt(&[
+            .adopt_next_day(&[
                 c_wire,
                 offered("sk_a", &a.wire, SigningKeyStatus::Retired),
                 b_wire,
@@ -989,7 +1211,7 @@ mod tests {
         let mut new_wire = offered("sk_new", &new.wire, SigningKeyStatus::Active);
         new_wire.endorsement = Some(old.endorse("sk_old", "sk_new", &new));
         assert!(
-            host.adopt(&[
+            host.adopt_next_day(&[
                 offered("sk_old", &old.wire, SigningKeyStatus::Retired),
                 new_wire,
             ])
@@ -1005,7 +1227,7 @@ mod tests {
         let mut new_wire = offered("sk_new", &new.wire, SigningKeyStatus::Active);
         new_wire.endorsement = Some(old.endorse("sk_old", "sk_new", &new));
         assert!(
-            host.adopt(&[
+            host.adopt_next_day(&[
                 offered("sk_old", &old.wire, SigningKeyStatus::Active),
                 offered("sk_live", &other.wire, SigningKeyStatus::Active),
                 new_wire,
@@ -1027,7 +1249,7 @@ mod tests {
         let mut customer_wire = offered("sk_customer", &customer.wire, SigningKeyStatus::Active);
         customer_wire.endorsement = Some(updawg.endorse("sk_updawg", "sk_customer", &customer));
 
-        let keys = PinnedKeys::anchored(
+        let keys = PinnedKeys::anchored_next_day(
             &anchor(&customer),
             &[
                 customer_wire,
@@ -1050,7 +1272,7 @@ mod tests {
         let customer = TestOrgKey::new();
         let server = TestOrgKey::new();
 
-        let err = PinnedKeys::anchored(
+        let err = PinnedKeys::anchored_next_day(
             &anchor(&customer),
             &[offered("sk_server", &server.wire, SigningKeyStatus::Active)],
         )
@@ -1058,7 +1280,7 @@ mod tests {
         assert!(matches!(err, CryptoError::AnchorNotOffered { .. }), "{err}");
 
         // alongside the customer's key, as the active one
-        let err = PinnedKeys::anchored(
+        let err = PinnedKeys::anchored_next_day(
             &anchor(&customer),
             &[
                 offered("sk_customer", &customer.wire, SigningKeyStatus::Retiring),
@@ -1072,7 +1294,7 @@ mod tests {
         let mut endorsed = offered("sk_server", &server.wire, SigningKeyStatus::Active);
         endorsed.endorsement = Some(server.endorse("sk_server", "sk_server", &server));
         assert!(
-            PinnedKeys::anchored(
+            PinnedKeys::anchored_next_day(
                 &anchor(&customer),
                 &[
                     offered("sk_customer", &customer.wire, SigningKeyStatus::Retiring),
@@ -1091,7 +1313,7 @@ mod tests {
         let mut second_wire = offered("sk_second", &second.wire, SigningKeyStatus::Active);
         second_wire.endorsement = Some(first.endorse("sk_first", "sk_second", &second));
 
-        let keys = PinnedKeys::anchored(
+        let keys = PinnedKeys::anchored_next_day(
             &anchor(&first),
             &[
                 offered("sk_first", &first.wire, SigningKeyStatus::Retired),
@@ -1115,7 +1337,7 @@ mod tests {
         let host = pinned(&[("sk_current", &current, SigningKeyStatus::Active)]);
 
         let keys = host
-            .adopt(&[
+            .adopt_next_day(&[
                 offered("sk_current", &current.wire, SigningKeyStatus::Active),
                 offered("sk_old", &old.wire, SigningKeyStatus::Retired),
             ])
@@ -1128,7 +1350,7 @@ mod tests {
         let mut sneaky_wire = offered("sk_sneaky", &sneaky.wire, SigningKeyStatus::Active);
         sneaky_wire.endorsement = Some(old.endorse("sk_old", "sk_sneaky", &sneaky));
         assert!(
-            host.adopt(&[
+            host.adopt_next_day(&[
                 offered("sk_current", &current.wire, SigningKeyStatus::Active),
                 offered("sk_old", &old.wire, SigningKeyStatus::Retired),
                 sneaky_wire,
@@ -1160,7 +1382,7 @@ mod tests {
         good_wire.endorsement = Some(old.endorse("sk_old", "sk_good", &good));
 
         assert!(
-            host.adopt(&[
+            host.adopt_next_day(&[
                 offered("sk_old", &old.wire, SigningKeyStatus::Active),
                 good_wire,
                 offered("sk_bad", &bad.wire, SigningKeyStatus::Active),
@@ -1185,7 +1407,7 @@ mod tests {
         new_wire.endorsement = Some(endorsement);
 
         let err = host
-            .adopt(&[
+            .adopt_next_day(&[
                 offered("sk_old", &old.wire, SigningKeyStatus::Active),
                 new_wire,
             ])
@@ -1210,7 +1432,7 @@ mod tests {
         new_wire.endorsement = Some(endorsement);
 
         assert!(
-            host.adopt(&[
+            host.adopt_next_day(&[
                 offered("sk_old", &old.wire, SigningKeyStatus::Active),
                 new_wire
             ])
@@ -1225,7 +1447,7 @@ mod tests {
         let host = pinned(&[("sk_old", &old, SigningKeyStatus::Active)]);
 
         let err = host
-            .adopt(&[
+            .adopt_next_day(&[
                 offered("sk_old", &old.wire, SigningKeyStatus::Active),
                 offered("sk_troublesome", &new.wire, SigningKeyStatus::Active),
             ])
