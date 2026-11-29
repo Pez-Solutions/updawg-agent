@@ -26,7 +26,10 @@ mode = "managed"
 # organization first. Take a kind out, or add it to deny, to keep this host
 # from ever doing it whatever is approved: "reboot" for a host nobody may
 # restart, "dist_upgrade" for one that stays on its release, "rollback" for
-# one that takes snapshots but never puts its filesystem back to one.
+# one that takes snapshots but never puts its filesystem back to one. On Rocky
+# and AlmaLinux, "dist_upgrade" also means trusting AlmaLinux's ELevate
+# project: the agent installs leapp from ELevate's repository, checked against
+# ELevate's signing key, and that repository and key stay on the host.
 #
 # Agents before "rollback" had its own name allowed it with "snapshot", and
 # this one still does when "rollback" is in neither list, with a warning.

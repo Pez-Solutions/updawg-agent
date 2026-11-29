@@ -617,7 +617,8 @@ fn qualified(pin: &Pin) -> String {
 /// `installed` maps [`qualified`] names to the version dpkg reports.
 ///
 /// # Errors
-/// [`BackendError::Refused`] when a package moved since the approval.
+/// [`BackendError::Refused`] when a package moved since the approval, or
+/// when `to` is older than `from`.
 pub fn still_to_do<'a>(
     pins: &'a [Pin],
     installed: &std::collections::BTreeMap<String, String>,
@@ -626,7 +627,13 @@ pub fn still_to_do<'a>(
     for pin in pins {
         match installed.get(&qualified(pin)).map(String::as_str) {
             Some(v) if v == pin.to => {}
-            Some(v) if v == pin.from => todo.push(pin),
+            Some(v) if v == pin.from => {
+                if let Some(why) = crate::version::backwards(Ecosystem::Deb, &pin.name, v, &pin.to)
+                {
+                    return Err(BackendError::Refused(why));
+                }
+                todo.push(pin);
+            }
             Some(v) => {
                 return Err(BackendError::Refused(format!(
                     "{} is at {v}, and the job was approved for {} to {}",

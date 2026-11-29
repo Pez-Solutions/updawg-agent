@@ -1012,6 +1012,54 @@ fn installed_versions_keep_every_install_of_an_install_only_package() {
     assert!(!versions.contains_key("jq.x86_64"));
 }
 
+/// dnf refuses an ordinary downgrade, but installs an older `kernel`
+/// alongside the newer ones (it shows as `Installing`, not `Downgrading`),
+/// and that kernel then boots by default.
+#[test]
+fn a_pin_older_than_any_installed_version_is_refused() {
+    let kernels = dnf::parse_versions(
+        "kernel.x86_64\t5.14.0-570.12.1.el9_6\nkernel.x86_64\t5.14.0-611.5.1.el9_7\n",
+    );
+    let refused = |pins: &[updawg_backends::Pin]| match dnf::still_to_do(pins, &kernels) {
+        Err(updawg_backends::BackendError::Refused(why)) => why,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let why = refused(&[pin(
+        "kernel",
+        "x86_64",
+        "5.14.0-611.5.1.el9_7",
+        "5.14.0-503.40.1.el9_5",
+    )]);
+    assert!(why.contains("older than 5.14.0-611.5.1.el9_7"), "{why}");
+    // newer than `from`, older than the newest kernel installed
+    let why = refused(&[pin(
+        "kernel",
+        "x86_64",
+        "5.14.0-570.12.1.el9_6",
+        "5.14.0-570.60.1.el9_6",
+    )]);
+    assert!(why.contains("older than 5.14.0-611.5.1.el9_7"), "{why}");
+
+    let newer = [pin(
+        "kernel",
+        "x86_64",
+        "5.14.0-611.5.1.el9_7",
+        "5.14.0-611.9.1.el9_7",
+    )];
+    assert_eq!(dnf::still_to_do(&newer, &kernels).expect("newer").len(), 1);
+    let installed = [pin(
+        "kernel",
+        "x86_64",
+        "5.14.0-570.12.1.el9_6",
+        "5.14.0-611.5.1.el9_7",
+    )];
+    assert!(
+        dnf::still_to_do(&installed, &kernels)
+            .expect("done")
+            .is_empty()
+    );
+}
+
 /// `dnf check-release-update` in `amazonlinux:2023.5.20240805.0`, after
 /// installing the plugin (AMIs have it, the container image doesn't). It
 /// offers up to 2023.10.20260330 even though 2023.12 exists.

@@ -211,17 +211,17 @@ impl<'a> Enroller<'a> {
         let request = build_request(token, csr, &facts, &self.agent_version);
         let response = self.exchange.post_enroll(&request).await?;
 
-        let pinned = validate(&response)?;
+        let pinned = validate(&response, &key)?;
 
         // --accept-new-org-key doesn't apply here. That flag overrides the
         // chain from previously pinned keys; the anchor is the operator's own
         // statement of which key to trust.
         if let Some(anchor) = &self.trusted_org_key {
-            PinnedKeys::anchored(anchor, &response.org_signing_keys).map_err(|e| {
-                EnrollError::NotTheTrustedKey {
+            PinnedKeys::anchored(anchor, &response.org_signing_keys, chrono::Utc::now()).map_err(
+                |e| EnrollError::NotTheTrustedKey {
                     detail: e.to_string(),
-                }
-            })?;
+                },
+            )?;
         }
 
         if let Some(current) = &existing {
@@ -299,7 +299,7 @@ fn check_key_endorsements(
     options: EnrollOptions,
 ) -> Result<()> {
     let pinned = PinnedKeys::from_wire(&current.org_signing_keys)?;
-    match pinned.adopt(offered) {
+    match pinned.adopt(offered, chrono::Utc::now()) {
         Ok(_) => Ok(()),
         Err(e) if options.accept_new_org_key => {
             tracing::warn!(
@@ -331,7 +331,13 @@ fn build_request(
     }
 }
 
-fn validate(response: &EnrollResponse) -> Result<PinnedKeys> {
+/// Everything a renewal checks ([`crate::transport`]), against the CA chain
+/// in the same response since nothing is pinned yet: a certificate for this
+/// host id, signed by that chain, for the key in the CSR, valid now and for
+/// at most 90 days. Without this a response the gateway didn't make would
+/// be written to disk and fail every handshake, or pin a chain that the
+/// next renewal is then checked against.
+fn validate(response: &EnrollResponse, key: &AgentKey) -> Result<PinnedKeys> {
     if !response.host_id.is_well_formed() {
         return Err(EnrollError::BadResponse(format!(
             "host id `{}` does not look like one ({}...)",
@@ -339,17 +345,35 @@ fn validate(response: &EnrollResponse) -> Result<PinnedKeys> {
             HostId::PREFIX
         )));
     }
-    if !response.certificate.contains("BEGIN CERTIFICATE") {
-        return Err(EnrollError::BadResponse(
-            "the certificate is not PEM".into(),
-        ));
-    }
     // The agent CA, which every renewal is checked against. (Not the
     // gateway's own certificate: that is a public one, checked against the
     // platform's roots.)
     if response.ca_chain.is_empty() {
         return Err(EnrollError::BadResponse(
             "no CA chain was returned; there would be nothing to check a renewal against".into(),
+        ));
+    }
+    let certificate = updawg_crypto::ClientCertificate::from_pem(&response.certificate)
+        .map_err(|e| EnrollError::BadResponse(e.to_string()))?;
+    updawg_crypto::cert::check_issued(
+        &response.certificate,
+        &response.ca_chain,
+        response.host_id.as_str(),
+    )
+    .map_err(|e| EnrollError::BadResponse(format!("{e}, with the CA chain it came with")))?;
+    // a certificate for another key would parse fine and then fail every
+    // handshake
+    if certificate.public_key_spki() != key.public_key_spki() {
+        return Err(EnrollError::BadResponse(
+            "the certificate is for a different key than the one this host asked for".into(),
+        ));
+    }
+    if certificate
+        .remaining(std::time::SystemTime::now())
+        .is_none()
+    {
+        return Err(EnrollError::BadResponse(
+            "the certificate has already expired".into(),
         ));
     }
     if response.org_signing_keys.is_empty() {
@@ -561,10 +585,35 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
+    /// Stands in for the certificate in [`response_with`]: the fake gateway
+    /// replaces it with one its CA issues for the request's CSR.
+    const ISSUED: &str = "(issued from the CSR)";
+    /// Stands in for the CA chain: replaced with the fake gateway's CA.
+    const OUR_CA: &str = "(the fake gateway's CA)";
+
+    /// How the fake gateway issues the certificate for [`ISSUED`].
+    #[derive(Debug, Clone, Copy)]
+    enum Issue {
+        /// As the real one does: the host id, thirty days, the CSR's key.
+        AsTheGateway,
+        ForAnotherHost,
+        ByAnotherCa,
+        ForAYear,
+        ForAnotherKey,
+        Expired,
+    }
+
     struct FakeGateway {
         reply: Mutex<Vec<Result<EnrollResponse>>>,
         seen: Arc<Mutex<Vec<EnrollRequest>>>,
+        ca: crate::testing::TestCa,
+        issue: Issue,
+    }
+
+    impl std::fmt::Debug for FakeGateway {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FakeGateway").finish_non_exhaustive()
+        }
     }
 
     impl FakeGateway {
@@ -572,11 +621,42 @@ mod tests {
             Self {
                 reply: Mutex::new(replies),
                 seen: Arc::new(Mutex::new(Vec::new())),
+                ca: crate::testing::TestCa::new(),
+                issue: Issue::AsTheGateway,
             }
         }
 
         fn ok(response: EnrollResponse) -> Self {
             Self::answering(vec![Ok(response)])
+        }
+
+        fn issuing(mut self, issue: Issue) -> Self {
+            self.issue = issue;
+            self
+        }
+
+        fn certificate_for(&self, request: &EnrollRequest, host_id: &str) -> String {
+            const DAY: Duration = Duration::from_secs(86_400);
+            let csr = match self.issue {
+                Issue::ForAnotherKey => AgentKey::generate()
+                    .unwrap()
+                    .certificate_request("another")
+                    .unwrap(),
+                _ => request.csr.clone(),
+            };
+            let (ca, host, aged, valid_for) = match self.issue {
+                Issue::AsTheGateway | Issue::ForAnotherKey => {
+                    (&self.ca, host_id, Duration::ZERO, 30 * DAY)
+                }
+                Issue::ForAnotherHost => (&self.ca, "hst_someoneelse", Duration::ZERO, 30 * DAY),
+                Issue::ByAnotherCa => {
+                    let other = crate::testing::TestCa::new();
+                    return other.sign_csr(&csr, host_id, Duration::ZERO, 30 * DAY);
+                }
+                Issue::ForAYear => (&self.ca, host_id, Duration::ZERO, 365 * DAY),
+                Issue::Expired => (&self.ca, host_id, 31 * DAY, 30 * DAY),
+            };
+            ca.sign_csr(&csr, host, aged, valid_for)
         }
     }
 
@@ -584,12 +664,25 @@ mod tests {
     impl EnrollExchange for FakeGateway {
         async fn post_enroll(&self, request: &EnrollRequest) -> Result<EnrollResponse> {
             self.seen.lock().unwrap().push(request.clone());
-            let mut replies = self.reply.lock().unwrap();
-            assert!(
-                !replies.is_empty(),
-                "the fake gateway was called more times than the test expected"
-            );
-            replies.remove(0)
+            let reply = {
+                let mut replies = self.reply.lock().unwrap();
+                assert!(
+                    !replies.is_empty(),
+                    "the fake gateway was called more times than the test expected"
+                );
+                replies.remove(0)
+            };
+            reply.map(|mut response| {
+                if response.certificate == ISSUED {
+                    response.certificate = self.certificate_for(request, response.host_id.as_str());
+                }
+                for ca in &mut response.ca_chain {
+                    if ca == OUR_CA {
+                        ca.clone_from(&self.ca.pem);
+                    }
+                }
+                response
+            })
         }
     }
 
@@ -639,7 +732,7 @@ mod tests {
             let _ = self.pair.public_key();
             let statement = updawg_protocol::EndorsementStatement {
                 org_id: updawg_protocol::OrgId::new("org_test"),
-                issued_at: "2026-09-24T11:00:00Z".parse().unwrap(),
+                issued_at: chrono::Utc::now() - chrono::Duration::days(1),
                 previous_key: updawg_protocol::EndorsedKey {
                     key_id: SigningKeyId::new(my_id),
                     public_key: self.wire.clone(),
@@ -665,8 +758,8 @@ mod tests {
     fn response_with(host_id: &str, keys: Vec<OrgSigningKey>) -> EnrollResponse {
         EnrollResponse {
             host_id: HostId::new(host_id),
-            certificate: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".into(),
-            ca_chain: vec!["-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----\n".into()],
+            certificate: ISSUED.into(),
+            ca_chain: vec![OUR_CA.into()],
             org_signing_keys: keys,
             config: ServerConfig::default(),
         }
@@ -1113,9 +1206,28 @@ mod tests {
             ),
         ];
 
-        for (response, why) in cases {
+        let issued_wrongly = [
+            (Issue::ForAnotherHost, "a certificate for another host id"),
+            (Issue::ByAnotherCa, "a certificate the CA chain didn't sign"),
+            (Issue::ForAYear, "a certificate valid for a year"),
+            (
+                Issue::ForAnotherKey,
+                "a certificate for a key this host doesn't hold",
+            ),
+            (Issue::Expired, "an expired certificate"),
+        ];
+        let cases = cases
+            .into_iter()
+            .map(|(response, why)| (response, Issue::AsTheGateway, why))
+            .chain(
+                issued_wrongly
+                    .into_iter()
+                    .map(|(issue, why)| (good_response(), issue, why)),
+            );
+
+        for (response, issue, why) in cases {
             let fx = Fixture::new();
-            let gateway = FakeGateway::ok(response);
+            let gateway = FakeGateway::ok(response).issuing(issue);
             let err = fx
                 .enroller(&gateway)
                 .enroll("t", EnrollOptions::default())
@@ -1184,10 +1296,18 @@ mod tests {
     #[test]
     fn the_documented_response_deserialises_and_validates() {
         let key = org_key("sk_01J8", SigningKeyStatus::Active);
+        let host_key = AgentKey::generate().unwrap();
+        let ca = crate::testing::TestCa::new();
+        let certificate = ca.sign_csr(
+            &host_key.certificate_request("3f2a9c1d").unwrap(),
+            "hst_01J9ZC6Q",
+            Duration::ZERO,
+            Duration::from_secs(30 * 86_400),
+        );
         let body = serde_json::json!({
             "host_id": "hst_01J9ZC6Q",
-            "certificate": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
-            "ca_chain": ["-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----"],
+            "certificate": certificate,
+            "ca_chain": [ca.pem],
             "org_signing_keys": [
                 { "key_id": "sk_01J8", "public_key": key.public_key, "status": "active" }
             ],
@@ -1196,7 +1316,8 @@ mod tests {
         .to_string();
 
         let response: EnrollResponse = serde_json::from_str(&body).unwrap();
-        let pinned = validate(&response).expect("the documented response should validate");
+        let pinned =
+            validate(&response, &host_key).expect("the documented response should validate");
         assert_eq!(pinned.describe().len(), 1);
         assert_eq!(response.config.checkin_timeout_s, 55);
         // not in the documented body; must default

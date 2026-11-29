@@ -9,6 +9,21 @@
 //!    the agent tells the operator how to install it instead. A preflight
 //!    installs nothing, so without leapp it returns
 //!    [`BackendError::CannotTell`].
+//!
+//!    On Rocky and AlmaLinux this starts with ELevate's `elevate-release`
+//!    package, fetched from a "latest" URL whose contents change. The agent
+//!    carries ELevate's signing key ([`ELEVATE_KEY`]), imports it into rpm's
+//!    keyring and installs the package with `localpkg_gpgcheck=1`, so dnf
+//!    refuses it unless a key rpm trusts signed it. (EL8 and EL9 leave that
+//!    check off for local and URL packages by default, which would leave only
+//!    TLS in the way.)
+//!
+//!    So allowing `dist_upgrade` on a Rocky or AlmaLinux host means trusting
+//!    ELevate: its key stays in rpm's keyring, and its repository
+//!    (`/etc/yum.repos.d/ELevate.repo`, enabled, at priority 90, ahead of the
+//!    distribution's) stays configured afterwards, including when the upgrade
+//!    fails or is refused. Removing `elevate-release` removes the repository;
+//!    the key is `gpg-pubkey-81b961a5`.
 //! 1. Check for blockers ([`blockers`], also used by the preflight): RHEL
 //!    family only, one major release at a time, leapp installed, nothing
 //!    version-locked. Then run `leapp preupgrade`; each inhibitor in its
@@ -36,6 +51,16 @@ const REPORT: &str = "/var/log/leapp/leapp-report.json";
 /// Repository mapping shipped by the data package, including its format
 /// version.
 const REPOMAP: &str = "/etc/leapp/files/repomap.json";
+
+/// ELevate's signing key, as AlmaLinux publishes it at
+/// `https://repo.almalinux.org/elevate/RPM-GPG-KEY-ELevate` and as
+/// `elevate-release` installs it (identical bytes, 2026-11-29). RSA 4096,
+/// `ELevate <packager@almalinux.org>`, fingerprint [`ELEVATE_FINGERPRINT`],
+/// which the tests check. It signs `elevate-release` and ELevate's
+/// repository.
+pub const ELEVATE_KEY: &str = include_str!("keys/RPM-GPG-KEY-ELevate");
+/// OpenPGP v4 fingerprint of [`ELEVATE_KEY`]'s primary key.
+pub const ELEVATE_FINGERPRINT: &str = "74E7F249EE698A4DACFB48C8429785E181B961A5";
 
 /// `/etc/os-release` IDs leapp can upgrade.
 const FAMILY: &[&str] = &["rhel", "rocky", "almalinux", "centos", "ol"];
@@ -245,7 +270,17 @@ fn leapp_upgrade_for(major: u32, format: (u32, u32)) -> Option<Vec<String>> {
 /// Returns a refusal naming `what` if dnf fails. A dnf transaction is
 /// all-or-nothing, so the host is unchanged in that case.
 async fn dnf_install(packages: &[&str], what: &str, log: &dyn LogSink) -> Result<()> {
+    dnf_install_with(&[], packages, what, log).await
+}
+
+async fn dnf_install_with(
+    options: &[&str],
+    packages: &[&str],
+    what: &str,
+    log: &dyn LogSink,
+) -> Result<()> {
     let mut args = vec!["install", "-y"];
+    args.extend_from_slice(options);
     args.extend_from_slice(packages);
     let status = crate::debian_upgrade::streamed("dnf", &args, log).await?;
     if status == 0 {
@@ -286,11 +321,13 @@ pub async fn install(host: &Host, log: &dyn LogSink) -> Result<()> {
     log.line(&format!(
         "leapp is not installed: installing it from AlmaLinux's ELevate, with {data}"
     ));
+    import_elevate_key(log).await?;
     let release =
         format!("https://repo.almalinux.org/elevate/elevate-release-latest-el{major}.noarch.rpm");
-    dnf_install(
+    dnf_install_with(
+        &["--setopt=localpkg_gpgcheck=1"],
         &[release.as_str()],
-        "ELevate's repository (elevate-release)",
+        "ELevate's repository (elevate-release), which has to be signed by ELevate's key",
         log,
     )
     .await?;
@@ -325,6 +362,46 @@ pub async fn install(host: &Host, log: &dyn LogSink) -> Result<()> {
         log,
     )
     .await
+}
+
+/// Imports [`ELEVATE_KEY`] into rpm's keyring, so that dnf can check
+/// `elevate-release`'s signature (step 0 in the module docs). rpm reads the
+/// key from a file, written into a directory only this process created.
+async fn import_elevate_key(log: &dyn LogSink) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    log.line(&format!(
+        "importing ELevate's signing key ({ELEVATE_FINGERPRINT}), which the agent carries, to check elevate-release with"
+    ));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir =
+        std::env::temp_dir().join(format!("updawg-elevate-key-{}-{nanos}", std::process::id()));
+    // `create` fails if the path exists, so nobody else's file or link is used.
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let file = dir.join("RPM-GPG-KEY-ELevate");
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&file)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, ELEVATE_KEY.as_bytes()));
+    let status = match written {
+        Ok(()) => match file.to_str() {
+            Some(path) => crate::debian_upgrade::streamed("rpm", &["--import", path], log).await,
+            None => Err(BackendError::Io(std::io::Error::other(
+                "the temporary directory's path is not UTF-8",
+            ))),
+        },
+        Err(e) => Err(e.into()),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    match status? {
+        0 => Ok(()),
+        status => Err(BackendError::Refused(format!(
+            "could not import ELevate's signing key (rpm exited {status}; the job log has its output), so nothing was installed"
+        ))),
+    }
 }
 
 /// Prepares the upgrade to `target`. The upgrade itself happens during the
@@ -421,6 +498,43 @@ mod tests {
         assert!(pinned.iter().all(|p| p.contains("0.22.0")), "{pinned:?}");
         assert_eq!(leapp_upgrade_for(9, (1, 2)), None);
         assert_eq!(leapp_upgrade_for(8, (1, 1)), None);
+    }
+
+    /// OpenPGP v4 fingerprint (RFC 4880, 12.2) of the first public-key
+    /// packet in an armored key.
+    fn v4_fingerprint(armored: &str) -> String {
+        use base64::Engine as _;
+        let body: String = armored
+            .lines()
+            .skip_while(|l| !l.is_empty())
+            .skip(1)
+            .take_while(|l| !l.starts_with('=') && !l.starts_with("-----"))
+            .collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .unwrap();
+        // Old-format public-key packet (tag 6) with a two-byte length, as
+        // gpg writes it.
+        assert_eq!(bytes[0], 0x99, "not an old-format public-key packet");
+        let len = usize::from(u16::from_be_bytes([bytes[1], bytes[2]]));
+        assert_eq!(bytes[3], 4, "not a v4 key");
+        let digest = aws_lc_rs::digest::digest(
+            &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
+            &bytes[..3 + len],
+        );
+        digest.as_ref().iter().fold(String::new(), |mut hex, b| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02X}");
+            hex
+        })
+    }
+
+    #[test]
+    fn the_compiled_in_elevate_key_is_elevates() {
+        assert_eq!(v4_fingerprint(ELEVATE_KEY), ELEVATE_FINGERPRINT);
+        // The key id rpm reports (gpg-pubkey-81b961a5) and that signs
+        // elevate-release-1.0-3 (429785E181B961A5).
+        assert!(ELEVATE_FINGERPRINT.ends_with("429785E181B961A5"));
     }
 
     #[test]
