@@ -156,6 +156,30 @@ impl TestCa {
     }
 }
 
+impl TestCa {
+    /// A client certificate for the key in `csr`, as the gateway issues at
+    /// enrollment: `common_name` is the host id, whatever the CSR asked for.
+    pub(crate) fn sign_csr(
+        &self,
+        csr: &str,
+        common_name: &str,
+        aged: Duration,
+        valid_for: Duration,
+    ) -> String {
+        let mut csr = rcgen::CertificateSigningRequestParams::from_pem(csr).unwrap();
+        csr.params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        csr.params.serial_number = Some(rcgen::SerialNumber::from_slice(&n.to_be_bytes()));
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, common_name);
+        csr.params.distinguished_name = dn;
+        let issued = SystemTime::now() - aged;
+        csr.params.not_before = issued.into();
+        csr.params.not_after = (issued + valid_for).into();
+        csr.signed_by(&self.issuer).unwrap().pem()
+    }
+}
+
 pub(crate) struct EnrolledHost {
     dir: PathBuf,
     pub(crate) state: LocalState,
