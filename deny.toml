@@ -7,7 +7,12 @@
 # Flag unmaintained crates too.
 unmaintained = "all"
 yanked = "deny"
-ignore = []
+ignore = [
+    # chrono is marked unmaintained, not vulnerable, and no release replaces
+    # it. The agent uses it for timestamps in the protocol and the scheduler.
+    # Drop this when it is maintained again or we move to jiff or time.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained only; no maintained chrono release to move to yet" },
+]
 
 [licenses]
 # Permissive licences, and MPL-2.0 (file-level copyleft, fine to link).
