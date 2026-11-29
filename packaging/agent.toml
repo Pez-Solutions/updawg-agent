@@ -25,6 +25,9 @@ mode = "managed"
 # Every kind of job. Each one still has to be approved and signed by your
 # organization first. Take a kind out, or add it to deny, to keep this host
 # from ever doing it whatever is approved: "reboot" for a host nobody may
-# restart, "dist_upgrade" for one that stays on its release.
+# restart, "dist_upgrade" for one that stays on its release. On Rocky and
+# AlmaLinux, "dist_upgrade" also means trusting AlmaLinux's ELevate project:
+# the agent installs leapp from ELevate's repository, checked against
+# ELevate's signing key, and that repository and key stay on the host.
 allow = ["refresh", "preflight", "apply_patch", "dist_upgrade", "reboot", "snapshot", "self_update"]
 deny  = []
