@@ -10,7 +10,7 @@ mode = "managed"
 # gateway_trust = "system"
 
 [permissions]
-allow = ["refresh", "preflight", "apply_patch", "dist_upgrade", "reboot", "snapshot", "self_update"]
+allow = ["refresh", "preflight", "apply_patch", "dist_upgrade", "reboot", "snapshot", "rollback", "self_update"]
 deny  = []
 
 [schedule]

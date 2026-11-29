@@ -406,20 +406,35 @@ macro_rules! say {
     }};
 }
 
+/// What `status` says under `config:` about the file at `path`.
+fn config_notes(out: &mut String, path: &str) {
+    match AgentConfig::load(path) {
+        Ok(config) => {
+            if !config.not_understood.is_empty() {
+                say!(
+                    out,
+                    "           not understood: {}; the agent changes nothing until they're fixed",
+                    config.not_understood.join(", ")
+                );
+            }
+            if config.permissions.rollback_implied() {
+                say!(
+                    out,
+                    "           warning: {}",
+                    updawg_agent_core::config::ROLLBACK_IMPLIED
+                );
+            }
+        }
+        Err(e) => say!(out, "           can't be used: {e:#}"),
+    }
+}
+
 fn status(cli: &Cli, state: &LocalState) -> Result<()> {
     // buffered so `updawgctl status | head` doesn't panic on the closed pipe
     let mut out = String::new();
     say!(out, "updawgctl {VERSION}");
     say!(out, "config:    {}", cli.config);
-    match AgentConfig::load(&cli.config) {
-        Ok(config) if !config.not_understood.is_empty() => say!(
-            out,
-            "           not understood: {}; the agent changes nothing until they're fixed",
-            config.not_understood.join(", ")
-        ),
-        Ok(_) => {}
-        Err(e) => say!(out, "           can't be used: {e:#}"),
-    }
+    config_notes(&mut out, &cli.config);
     say!(out, "state dir: {}", state.root().display());
 
     match state.identity().context("reading identity")? {
@@ -725,7 +740,32 @@ fn emit(text: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_checkin, describe_job, plural};
+    use super::{config_notes, describe_checkin, describe_job, plural};
+
+    #[test]
+    fn status_warns_when_rollback_comes_only_with_snapshot() {
+        let dir = std::env::temp_dir().join(format!("updawgctl-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = |permissions: &str| {
+            let path = dir.join("agent.toml");
+            std::fs::write(
+                &path,
+                format!("server = \"https://a\"\n[permissions]\n{permissions}\n"),
+            )
+            .unwrap();
+            let mut out = String::new();
+            config_notes(&mut out, path.to_str().unwrap());
+            out
+        };
+        let implied = notes("allow = [\"snapshot\"]");
+        assert!(
+            implied.contains("warning: rollback is allowed only because snapshot implies it"),
+            "{implied}"
+        );
+        assert_eq!(notes("allow = [\"snapshot\", \"rollback\"]"), "");
+        assert_eq!(notes("allow = [\"snapshot\"]\ndeny = [\"rollback\"]"), "");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_check_in_says_when_and_whether_it_worked() {
