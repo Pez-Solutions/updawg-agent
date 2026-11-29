@@ -18,6 +18,7 @@ pub mod dnf;
 pub mod leapp_upgrade;
 pub mod release;
 pub mod ubuntu_upgrade;
+pub mod version;
 
 use async_trait::async_trait;
 use std::collections::BTreeSet;

@@ -573,6 +573,22 @@ mod apply {
         assert!(why.contains("not installed"), "{why}");
     }
 
+    /// apt-get refuses these too, but only because nothing passes
+    /// `--allow-downgrades`.
+    #[test]
+    fn a_pin_to_an_older_version_is_refused_and_one_to_the_same_is_done() {
+        let pins = [pin("openssl", "3.5.1-2", "3.5.1-1")];
+        let why = refused(still_to_do(&pins, &installed(&[("openssl", "3.5.1-2")])));
+        assert!(why.contains("older than 3.5.1-2"), "{why}");
+        let pins = [pin("openssl", "1:3.5.1-1", "3.6.0-1")];
+        let why = refused(still_to_do(&pins, &installed(&[("openssl", "1:3.5.1-1")])));
+        assert!(why.contains("older"), "{why}");
+
+        let same = [pin("openssl", "3.5.1-2", "3.5.1-2")];
+        let todo = still_to_do(&same, &installed(&[("openssl", "3.5.1-2")])).unwrap();
+        assert!(todo.is_empty());
+    }
+
     #[test]
     fn the_command_line_names_exact_versions_and_keeps_local_config() {
         let pins = [pin("openssl", "3.5.1-1", "3.5.1-2")];
