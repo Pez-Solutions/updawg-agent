@@ -3030,6 +3030,35 @@ argv = ["sh", "-c", "echo app is down >&2; exit 1"]
     }
 
     #[tokio::test]
+    async fn a_host_that_denies_rollback_refuses_one_and_still_takes_snapshots() {
+        let (w, snapshots) = with_snapshots(
+            world_allowing("managed", succeeds, "deny = [\"rollback\"]", ALLOW_SNAPSHOT),
+            false,
+        );
+        w.backend.packages.lock().unwrap().push(openssl("3.5.1-1"));
+        w.executor
+            .deliver(snapshotting(&w, SnapshotPolicy::Required))
+            .await;
+        let installed = completed(&w).await;
+        assert_eq!(installed.status, JobStatus::Succeeded, "{installed:?}");
+
+        w.executor
+            .deliver(job(&w, |j| {
+                j.spec = JobSpec::Rollback(updawg_protocol::Rollback {
+                    snapshot_id: installed.snapshot_id.clone().unwrap(),
+                });
+            }))
+            .await;
+        let refused = refusals(&w);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].contains("does not permit rollback"),
+            "{refused:?}"
+        );
+        assert_eq!(snapshots.rolled_back.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn a_signed_job_with_a_package_name_that_is_an_option_is_refused() {
         let w = world("managed", succeeds);
         w.executor

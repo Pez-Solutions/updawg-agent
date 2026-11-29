@@ -139,9 +139,13 @@ async fn main() -> Result<()> {
     for kind in JobKind::ALL {
         tracing::info!(
             ?kind,
+            permission = kind.permission(),
             permitted = config.admits(kind, None),
             "local permission"
         );
+    }
+    if config.permissions.rollback_implied() {
+        tracing::warn!("{}", updawg_agent_core::config::ROLLBACK_IMPLIED);
     }
 
     if cli.check_config {

@@ -66,6 +66,23 @@ including `reboot` and `dist_upgrade`, because jobs only run if the
 organization approved and signed them. To restrict a host, narrow the allow
 list or add to `deny`. `mode = "observe"` makes it report only.
 
+| Permission     | Job kind            | What it lets a signed job do                  |
+| -------------- | ------------------- | --------------------------------------------- |
+| `refresh`      | `refresh_inventory` | Collect and upload a fresh inventory          |
+| `preflight`    | `run_preflight`     | Check whether a change would succeed          |
+| `apply_patch`  | `apply_updates`     | Install exactly the approved package versions |
+| `dist_upgrade` | `dist_upgrade`      | Upgrade to an approved release                |
+| `reboot`       | `reboot`            | Reboot, or install with a reboot after        |
+| `snapshot`     | `snapshot`          | Take a snapshot, alone or before a change     |
+| `rollback`     | `rollback`          | Put the filesystem back to a snapshot         |
+| `self_update`  | `self_update`       | Update the agent itself                       |
+
+`rollback` used to come with `snapshot`, and still does while `rollback` is
+in neither list: `updawgd` logs a warning at startup and `updawgctl status`
+shows it. Allow `rollback` to keep it, or deny it to take snapshots without
+rollbacks. An agent older than the name doesn't know it, and `deny =
+["rollback"]` puts that agent in observe mode, so upgrade first.
+
 Each check-in tells the server the agent's mode and which job kinds its config
 allows, so the portal can show that a host will refuse a job before anyone
 approves it. Only the result is sent; the rules themselves are evaluated here.

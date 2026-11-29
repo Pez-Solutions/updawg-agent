@@ -50,6 +50,10 @@ impl JobKind {
     }
 
     /// The permission name checked against `[permissions]` in `agent.toml`.
+    ///
+    /// Each kind has its own. `rollback` was part of `snapshot` before it had
+    /// a name, and the agent still allows it wherever `snapshot` is allowed
+    /// and `rollback` is in neither list.
     #[must_use]
     pub const fn permission(self) -> &'static str {
         match self {
@@ -58,7 +62,8 @@ impl JobKind {
             Self::ApplyUpdates => "apply_patch",
             Self::DistUpgrade => "dist_upgrade",
             Self::Reboot => "reboot",
-            Self::Snapshot | Self::Rollback => "snapshot",
+            Self::Snapshot => "snapshot",
+            Self::Rollback => "rollback",
             Self::SelfUpdate => "self_update",
         }
     }
@@ -627,10 +632,9 @@ mod tests {
     fn all_holds_every_kind_exactly_once() {
         let distinct: std::collections::BTreeSet<&str> =
             JobKind::ALL.iter().map(|k| k.permission()).collect();
-        // Snapshot and Rollback share a permission. The count catches a variant
-        // pasted in twice.
+        // one permission per kind; the count catches a variant pasted in twice
         assert_eq!(JobKind::ALL.len(), 8);
-        assert_eq!(distinct.len(), 7);
+        assert_eq!(distinct.len(), 8);
         for kind in JobKind::ALL {
             // exhaustive, so a new variant fails to compile here until it's
             // also added to `ALL`

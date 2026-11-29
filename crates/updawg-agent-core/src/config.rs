@@ -21,13 +21,43 @@ pub struct Permissions {
     pub deny: BTreeSet<String>,
 }
 
+/// Logged at startup and shown by `updawgctl status` when
+/// [`Permissions::rollback_implied`].
+pub const ROLLBACK_IMPLIED: &str = "rollback is allowed only because snapshot implies it, so \
+     a signed job can put this host's filesystem back to a snapshot. Add \"rollback\" to \
+     allow in [permissions] to keep that, or to deny to turn it off and keep snapshots";
+
 impl Permissions {
     /// Deny beats allow. An empty allow list permits nothing, so a truncated
     /// config fails closed.
+    ///
+    /// Rollback is also permitted where [`Self::rollback_implied`]: before
+    /// `rollback` had its own name it came with `snapshot`, and files written
+    /// then mean both.
     #[must_use]
     pub fn permits(&self, kind: JobKind) -> bool {
         let p = kind.permission();
-        !self.deny.contains(p) && self.allow.contains(p)
+        !self.deny.contains(p)
+            && (self.allow.contains(p) || (kind == JobKind::Rollback && self.rollback_implied()))
+    }
+
+    /// Whether rollback is permitted only because snapshot is: `snapshot` is
+    /// allowed and not denied, and `rollback` is in neither list.
+    #[must_use]
+    pub fn rollback_implied(&self) -> bool {
+        let rollback = JobKind::Rollback.permission();
+        self.permits(JobKind::Snapshot)
+            && !self.allow.contains(rollback)
+            && !self.deny.contains(rollback)
+    }
+
+    /// The allow list with what `snapshot` implies written out.
+    fn allowed(&self) -> BTreeSet<String> {
+        let mut allow = self.allow.clone();
+        if self.rollback_implied() {
+            allow.insert(JobKind::Rollback.permission().to_owned());
+        }
+        allow
     }
 
     /// Narrows these permissions by what the server offers. The result is
@@ -35,7 +65,11 @@ impl Permissions {
     #[must_use]
     pub fn intersect(&self, server: &Self) -> Self {
         Self {
-            allow: self.allow.intersection(&server.allow).cloned().collect(),
+            allow: self
+                .allowed()
+                .intersection(&server.allowed())
+                .cloned()
+                .collect(),
             deny: self.deny.union(&server.deny).cloned().collect(),
         }
     }
@@ -573,6 +607,11 @@ mod tests {
             let cfg = AgentConfig::from_toml(raw).unwrap();
             assert!(cfg.not_understood.is_empty(), "{:?}", cfg.not_understood);
             assert_eq!(cfg.mode, Mode::Managed);
+            // every kind, each by its own name
+            for kind in JobKind::ALL {
+                assert!(cfg.admits(kind, None), "{kind:?}");
+            }
+            assert!(!cfg.permissions.rollback_implied());
         }
     }
 
@@ -677,6 +716,78 @@ mod tests {
         let merged = local.intersect(&server);
         assert!(merged.allow.len() <= local.allow.len());
         assert!(!merged.allow.contains("c"));
+    }
+
+    fn from(permissions: &str) -> AgentConfig {
+        AgentConfig::from_toml(&format!(
+            "server = \"https://a\"\n[permissions]\n{permissions}\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn denying_rollback_keeps_snapshots() {
+        let cfg = from("allow = [\"snapshot\"]\ndeny = [\"rollback\"]");
+        assert!(cfg.not_understood.is_empty(), "{:?}", cfg.not_understood);
+        assert_eq!(cfg.mode, Mode::Managed);
+        assert!(cfg.admits(JobKind::Snapshot, None));
+        assert!(!cfg.admits(JobKind::Rollback, None));
+        assert!(!cfg.permissions.rollback_implied());
+    }
+
+    #[test]
+    fn rollback_allowed_by_name_is_not_implied() {
+        let cfg = from("allow = [\"snapshot\", \"rollback\"]");
+        assert!(cfg.admits(JobKind::Snapshot, None));
+        assert!(cfg.admits(JobKind::Rollback, None));
+        assert!(!cfg.permissions.rollback_implied());
+
+        let alone = from("allow = [\"rollback\"]");
+        assert!(!alone.admits(JobKind::Snapshot, None));
+        assert!(alone.admits(JobKind::Rollback, None));
+    }
+
+    #[test]
+    fn snapshot_alone_implies_rollback() {
+        let cfg = from("allow = [\"snapshot\"]");
+        assert!(cfg.admits(JobKind::Rollback, None));
+        assert!(cfg.permissions.rollback_implied());
+    }
+
+    #[test]
+    fn denying_snapshot_denies_the_rollback_it_implied() {
+        // what `deny = ["snapshot"]` has always meant
+        let cfg = from("allow = [\"snapshot\"]\ndeny = [\"snapshot\"]");
+        assert!(!cfg.admits(JobKind::Snapshot, None));
+        assert!(!cfg.admits(JobKind::Rollback, None));
+        assert!(!cfg.permissions.rollback_implied());
+        // naming rollback is a separate decision
+        let named = from("allow = [\"snapshot\", \"rollback\"]\ndeny = [\"snapshot\"]");
+        assert!(named.admits(JobKind::Rollback, None));
+    }
+
+    #[test]
+    fn nothing_is_implied_without_snapshot() {
+        let cfg = from("allow = [\"apply_patch\"]");
+        assert!(!cfg.admits(JobKind::Rollback, None));
+        assert!(!cfg.permissions.rollback_implied());
+    }
+
+    #[test]
+    fn the_server_cannot_widen_what_snapshot_implies() {
+        // the server's `snapshot` implies rollback too, but local deny wins
+        let local = from("allow = [\"snapshot\"]\ndeny = [\"rollback\"]");
+        let server = perms(&["snapshot", "rollback"], &[]);
+        assert!(local.admits(JobKind::Snapshot, Some(&server)));
+        assert!(!local.admits(JobKind::Rollback, Some(&server)));
+
+        let implied = managed(&["snapshot"], &[]);
+        assert!(implied.admits(JobKind::Rollback, Some(&perms(&["snapshot"], &[]))));
+        assert!(!implied.admits(
+            JobKind::Rollback,
+            Some(&perms(&["snapshot"], &["rollback"]))
+        ));
+        assert!(!managed(&["rollback"], &[]).admits(JobKind::Rollback, Some(&perms(&[], &[]))));
     }
 
     /// The full documented example config.
@@ -837,13 +948,13 @@ mod policy_tests {
     }
 
     #[test]
-    fn one_permission_covering_two_kinds_reports_both() {
-        // `snapshot` gates both Snapshot and Rollback
-        let policy = config(Mode::Managed, &["snapshot"]).local_policy();
+    fn snapshot_still_implies_rollback_and_says_so() {
+        let cfg = config(Mode::Managed, &["snapshot"]);
         assert_eq!(
-            policy.permitted_job_kinds,
+            cfg.local_policy().permitted_job_kinds,
             vec![JobKind::Snapshot, JobKind::Rollback]
         );
+        assert!(cfg.permissions.rollback_implied());
     }
 
     #[test]
@@ -872,6 +983,8 @@ mod policy_tests {
             vec!["refresh"],
             vec!["refresh", "apply_patch", "reboot", "dist_upgrade"],
             vec!["snapshot", "self_update", "preflight"],
+            vec!["rollback"],
+            vec!["snapshot", "rollback"],
         ] {
             for mode in [Mode::Observe, Mode::Managed] {
                 let cfg = config(mode, &allow);
