@@ -54,6 +54,7 @@ use crate::{
     Result, apt::Ran,
 };
 use async_trait::async_trait;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use updawg_protocol::{
     AdvisoryHint, AvailableUpdate, Ecosystem, InstalledPackage, PendingRemoval, Replacement,
@@ -788,7 +789,9 @@ pub fn parse_versions(out: &str) -> BTreeMap<String, Vec<String>> {
 /// The pins not yet at their approved version.
 ///
 /// # Errors
-/// [`BackendError::Refused`] when a package moved since the approval.
+/// [`BackendError::Refused`] when a package moved since the approval, or
+/// when `to` is older than an installed version (install-only packages
+/// like `kernel` can have several).
 pub fn still_to_do<'a>(
     pins: &'a [Pin],
     installed: &BTreeMap<String, Vec<String>>,
@@ -798,7 +801,19 @@ pub fn still_to_do<'a>(
         let have = installed.get(&key(&pin.name, &pin.arch));
         match have {
             Some(v) if v.contains(&pin.to) => {}
-            Some(v) if v.contains(&pin.from) => todo.push(pin),
+            Some(v) if v.contains(&pin.from) => {
+                // the newest installed, not just `from`: an older kernel
+                // installs alongside the newer ones and boots by default
+                let newest = v.iter().max_by(|a, b| {
+                    crate::version::compare(Ecosystem::Rpm, a, b).unwrap_or(Ordering::Equal)
+                });
+                if let Some(why) = newest.and_then(|have| {
+                    crate::version::backwards(Ecosystem::Rpm, &pin.name, have, &pin.to)
+                }) {
+                    return Err(BackendError::Refused(why));
+                }
+                todo.push(pin);
+            }
             Some(v) => {
                 return Err(BackendError::Refused(format!(
                     "{} is at {}, and the job was approved for {} to {}",

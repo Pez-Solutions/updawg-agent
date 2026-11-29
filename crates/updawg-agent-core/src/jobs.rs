@@ -245,6 +245,21 @@ fn check_pins(pins: &[PackagePin]) -> std::result::Result<(), String> {
     pins.iter().try_for_each(PackagePin::check)
 }
 
+/// Refuses a pin whose `to` is older than its `from`, by the host's package
+/// manager's ordering. Reinstalling the same version is left to the backend,
+/// which treats it as done. The backend checks again against what is
+/// actually installed; this refuses before anything else runs, a snapshot
+/// included.
+fn forward_only(
+    ecosystem: updawg_protocol::Ecosystem,
+    pins: &[PackagePin],
+) -> std::result::Result<(), String> {
+    pins.iter()
+        .filter(|p| !p.from.is_empty())
+        .find_map(|p| updawg_backends::version::backwards(ecosystem, &p.name, &p.from, &p.to))
+        .map_or(Ok(()), Err)
+}
+
 pub struct Executor {
     reporter: Arc<dyn Reporter>,
     state: LocalState,
@@ -610,6 +625,7 @@ impl Executor {
                 let Some(backend) = self.backend.clone() else {
                     return Err("this host has no package manager the agent can drive".into());
                 };
+                forward_only(backend.ecosystem(), &apply.packages)?;
                 Work::Apply(
                     ApplyPlan {
                         packages: apply
@@ -3048,6 +3064,36 @@ argv = ["sh", "-c", "echo app is down >&2; exit 1"]
         let refused = refusals(&w);
         assert!(refused[0].contains("not a package name"), "{refused:?}");
         assert_eq!(w.backend.applied.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_signed_job_that_would_install_an_older_version_is_refused() {
+        let w = world("managed", succeeds);
+        let apply = |from: &str, to: &str| {
+            let (from, to) = (from.to_owned(), to.to_owned());
+            job(&w, move |j| {
+                j.spec = JobSpec::ApplyUpdates(ApplyUpdates {
+                    packages: vec![PackagePin {
+                        name: "openssl".into(),
+                        arch: "amd64".into(),
+                        from,
+                        to,
+                    }],
+                    ..ApplyUpdates::default()
+                });
+            })
+        };
+        // by dpkg's order, not the strings': ~ sorts first
+        w.executor.deliver(apply("3.5.1-2", "3.5.1~rc1-9")).await;
+        let refused = refusals(&w);
+        assert!(refused[0].contains("is older than 3.5.1-2"), "{refused:?}");
+        assert_eq!(w.backend.applied.load(Ordering::SeqCst), 0);
+
+        // the same version goes on to the backend, which has nothing to do
+        w.executor.deliver(apply("3.5.1-2", "3.5.1-2")).await;
+        completed(&w).await;
+        assert_eq!(refusals(&w).len(), 1);
+        assert_eq!(w.backend.applied.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

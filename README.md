@@ -51,7 +51,9 @@ Release binaries are statically linked against musl for `x86_64` and
    command" variant, and every field a job carries is checked before it
    reaches a command line (`PackagePin::check`, `--` before positional
    arguments). Someone with full control of the Updawg control plane still
-   can't run arbitrary commands on a host. Adding a variant, or a field that
+   can't run arbitrary commands on a host, or install an older version of a
+   package than the one installed (compared the way dpkg or rpm compares
+   them). Adding a variant, or a field that
    ends up in a command, is a security decision.
 3. **Local config wins.** The server decides what to approve and send, but
    nothing it sends gets the agent to do more than `/etc/updawg/agent.toml`
